@@ -29,7 +29,8 @@ class CameraCapture
         output_geometry_keep_aspect: true,
         output_geometry_crop:        false,
         wait_for_camera:             false,
-        capture_timeout:             60*5
+        capture_timeout:             60*5,
+        auto_shutterspeed_threshold: 32000
     }
 
 
@@ -40,6 +41,7 @@ class CameraCapture
         @prompt = TTY::Prompt.new( quiet: true, interrupt: :noop )
         @command_queue = Queue.new
         @result_queue = Queue.new
+        @autoss_queue = Queue.new
 
         self.load_config( options )
     end
@@ -57,11 +59,17 @@ class CameraCapture
     # the handle for the intermediary/oob thread
     attr_accessor :interface_thread
 
+    # the handle for the auto-shutterspeed thead
+    attr_accessor :autoss_thread
+
     # the queue for sending data into the capture thread
     attr_accessor :command_queue
 
     # the queue for getting data out of the capture thread
     attr_accessor :result_queue
+
+    # the queue for getting brightness data out of the capture thread
+    attr_accessor :autoss_queue
 
     # the config hash
     attr_accessor :config
@@ -221,6 +229,10 @@ class CameraCapture
                     self.capture_thread = Thread.new{ self.run_capture_thread }
                 end
 
+                unless self.autoss_thread && self.autoss_thread.alive?
+                    self.autoss_thread = Thread.new{ self.run_autoss_thread }
+                end
+
                 # close the capture on timeout (nobody is streaming)
                 pids = IO.popen( ['lsof', '-w', '-Fp', self.config[ :output_device ]], "r", :err=>[:child, :out] ).readlines.delete_if{|x| x=='' } rescue []
                 if pids.count <= 1
@@ -251,58 +263,74 @@ class CameraCapture
         self.capture_geometry_aspect = Rational( image.columns, image.rows )
 
         io = IO.popen( self.ffmpeg_cmdline , "w") do |ffmpeg_io|
+            @mutex = Thread::Mutex.new
+            @last = Time.now.to_f-3
+            @runs = 0
             loop do
-                # read a preview image and send it off to ffmpeg
-                ffmpeg_io.write( self.selected_camera.preview.data )
+                sleep 0.025
+                Thread.new {
+                    # read a preview image and send it off to ffmpeg
+                    @mutex.synchronize {
+                        @img = self.selected_camera.preview.data
+                        ffmpeg_io.write( @img )
+                    }
 
-                # attempt to load/run a new task
-                action, data = begin
-                    self.command_queue.pop( true )
-                rescue
-                    [ nil, nil ]
-                end
+                    # if it's time, run a new thread to calulate the scene brightness
+                    if Time.now.to_f - @last > 3 and @runs > 10
+                        @runs = @runs + 1
+                        @last = Time.now.to_i
+                        self.calculate_brightness( @img )
+                    end
 
-                case action
-                    when 'autofocusdrive'
-                        self.selected_camera.update( autofocusdrive: 1 )
-                        #self.selected_camera.update( eosremoterelease: "Press Half" )
-                        #self.selected_camera.update( eosremoterelease: "Release Full" )
-                        #self.selected_camera.update( autofocusdrive: 0 )
-                        #self.selected_camera.update( eosremoterelease: "None" )
+                    # attempt to load/run a new task
+                    action, data = begin
+                        self.command_queue.pop( true )
+                    rescue
+                        [ nil, nil ]
+                    end
 
-                    when 'cancelautofocus'
-                        # i honestly have no idea what it's doing, or what i'm doing
-                        self.selected_camera.update( autofocusdrive: 0 )
-                        self.selected_camera.update( cancelautofocus: 1 )
-                        self.selected_camera.update( cancelautofocus: 0 )
+                    case action
+                        when 'autofocusdrive'
+                            self.selected_camera.update( autofocusdrive: 1 )
+                            #self.selected_camera.update( eosremoterelease: "Press Half" )
+                            #self.selected_camera.update( eosremoterelease: "Release Full" )
+                            #self.selected_camera.update( autofocusdrive: 0 )
+                            #self.selected_camera.update( eosremoterelease: "None" )
 
-                    when 'manualfocusdrive'
-                        self.selected_camera.update( manualfocusdrive: data )
-                        self.selected_camera.update( manualfocusdrive: "None" )
+                        when 'cancelautofocus'
+                            # i honestly have no idea what it's doing, or what i'm doing
+                            self.selected_camera.update( autofocusdrive: 0 )
+                            self.selected_camera.update( cancelautofocus: 1 )
+                            self.selected_camera.update( cancelautofocus: 0 )
 
-                    when 'getconfig'
-                        node,func = data.split( ":" )
-                        if node && func
-                            self.result_queue.push( [ self.selected_camera.config[ node ].send( func.to_sym ) ] )
-                        else
-                            self.result_queue.push( [ self.selected_camera.config ] )
-                        end
+                        when 'manualfocusdrive'
+                            self.selected_camera.update( manualfocusdrive: data )
+                            self.selected_camera.update( manualfocusdrive: "None" )
 
-                    when 'update'
-                        node,value = data.split(":")
-                        self.selected_camera.update( node.to_sym => value ) rescue nil
+                        when 'getconfig'
+                            node,func = data.split( ":" )
+                            if node && func
+                                self.result_queue.push( [ self.selected_camera.config[ node ].send( func.to_sym ) ] )
+                            else
+                                self.result_queue.push( [ self.selected_camera.config ] )
+                            end
 
-                    when 'snapshot'
-                        fn = "%s_camera_caputre.jpg" % [ Time.now.strftime( "%F-%H%M%S" ) ]
-                        fh = File.open( "%s" % [ fn ], 'w+' )
-                        fh.write( self.selected_camera.preview.data )
-                        fh.close
-                        self.help_message = "Saved snapshot as %s!" % [ fn ]
+                        when 'update'
+                            node,value = data.split(":")
+                            self.selected_camera.update( node.to_sym => value ) rescue nil
 
-                    when 'exit'
-                        self.result_queue.push [ 'bye' ]
-                        break
-                end
+                        when 'snapshot'
+                            fn = "%s_camera_caputre.jpg" % [ Time.now.strftime( "%F-%H%M%S" ) ]
+                            fh = File.open( "%s" % [ fn ], 'w+' )
+                            fh.write( @img )
+                            fh.close
+                            self.help_message = "Saved snapshot as %s!" % [ fn ]
+
+                        when 'exit'
+                            self.result_queue.push [ 'bye' ]
+                            break
+                    end
+                }
             end # loop
         end # io
 
@@ -325,9 +353,63 @@ class CameraCapture
     end
 
 
+    # manage the brightness of the scene automatically
+    #
+    def run_autoss_thread
+        loop do
+            sleep 0.25
+            unless self.autoss_queue.empty?
+                brightness = self.autoss_queue.pop.to_i
+                values = self.command( 'getconfig', arg: 'shutterspeed:choices', wait_for_result: true ).first
+                values_max = values.size - 1
+
+                current = self.command( 'getconfig', arg: 'shutterspeed:value', wait_for_result: true ).first
+                new_idx = current_idx = values.index( current )
+
+                # it's dark
+                if brightness < (self.config[ :auto_shutterspeed_threshold ] - 2000)
+                    # adjust the shutter speed down one step unless we're already at minimum
+                    unless current_idx == 0
+                        new_idx = current_idx - 1
+                    end
+
+                # it's bright
+                elsif brightness > (self.config[ :auto_shutterspeed_threshold ] + 2000)
+                    # adjust the shutter speed up one step unless we're already at minimum
+                    unless current_idx == values_max
+                        new_idx = current_idx + 1
+                    end
+                end
+
+                unless new_idx == current_idx
+                    self.command( 'update', arg: 'shutterspeed:%s' % [ values[new_idx] ] )
+                end
+            end
+        end
+    end
+
+
     ##############################################
     # V I D E O  F U N C T I O N S
     ##############################################
+
+    # calculate the brightness of the scene and push it into autoss_queue
+    # value ranges from 0 (complete darkness) to 64000 (all white)
+    #
+    def calculate_brightness( data )
+        image = Magick::Image.from_blob( data ).first
+        values = []
+        image.each_pixel do |pixel, c, r|
+            values << Math.sqrt(
+                    0.299 * pixel.red**2 +
+                    0.587 * pixel.green**2 +
+                    0.114 * pixel.blue**2
+                ).to_i
+        end
+
+        self.autoss_queue.push( values.sum / values.size )
+    end
+
 
     # make sure the v4l2 device is loaded
     #
@@ -410,16 +492,17 @@ class CameraCapture
                     4
                 } },
             { name: "Adjust Shutter Speed", key: 's', value: -> { self.menu_config_slider( 'shutterspeed', 'a shutter speed.' ); 5 } },
-            { name: "Adjust ISO", key: 'i', value: -> { self.menu_config_slider( 'iso', 'an ISO.' ); 6 } },
-            { name: "Save Snapshot to File", key: 'S', value: -> { self.menu_save_snapshot; 7 } },
+            { name: "Adjust Auto-SS Threshold", key: 'A', value: -> { self.menu_autoss_threshold; 6 } },
+            { name: "Adjust ISO", key: 'i', value: -> { self.menu_config_slider( 'iso', 'an ISO.' ); 7 } },
+            { name: "Save Snapshot to File", key: 'S', value: -> { self.menu_save_snapshot; 8 } },
             { name: "Send gphoto2 config", key: 'g', value: Proc.new{
                     cmd = self.prompt.ask "Enter a gphoto2 config like \"node_name:value\". Enter an empty line to cancel.\n>"
                     self.command( 'update', arg: cmd ) if cmd
-                    8
+                    9
                 }
             },
-            { name: "Restart capture", key: "r", value: -> { self.command( 'exit', wait_for_result: true ); 9} },
-            { name: "Exit", key: :escape, key_name: 'esc', value: -> { self.interface_thread.kill;self.interface_thread.join;self.capture_thread.kill;exit 0 } }
+            { name: "Restart capture", key: "r", value: -> { self.command( 'exit', wait_for_result: true ); 10} },
+            { name: "Exit", key: :escape, key_name: 'esc', value: -> { self.interface_thread.kill;self.interface_thread.join;self.capture_thread.kill;self.autoss_thread.kill;exit 0 } }
           ]
 
         selected = 1
@@ -545,6 +628,18 @@ class CameraCapture
     def menu_save_snapshot
         self.command( 'snapshot' )
         sleep 0.25
+    end
+
+    # change the auto-shutterspeed threshold.
+    #
+    def menu_autoss_threshold
+        self.config[ :auto_shutterspeed_threshold ] = self.prompt.slider(
+            "Select Threshold; lower is darker, higher is brigher.",
+            min: 15000,
+            max: 45000,
+            step: 1000,
+            default: self.config[ :auto_shutterspeed_threshold ]
+        )
     end
 
 end
